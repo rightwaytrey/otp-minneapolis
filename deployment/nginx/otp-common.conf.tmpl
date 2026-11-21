@@ -181,6 +181,37 @@
         client_max_body_size 1k;
     }
 
+    # Calm / Wander bike routing (backlog 76.1, rider ask 2026-11-21): POST
+    # /api/bike/access -> the RunScout bike engine (~/projects/runscout,
+    # `runscout serve`, 127.0.0.1:8787 on the DESKTOP). The app sends the
+    # rider's position and the stops they could board at; the engine answers
+    # with the nicest ride that still catches each bus. Read-only compute, no
+    # state, ~0.5 s per call; the results screen fires one call per bike option,
+    # hence otp_api (10 r/s) rather than otp_ai (30 r/m).
+    # Only this prefix is proxied: the engine's other routes (/api/routes can
+    # start an Overpass download) stay unreachable from outside.
+    # The engine holds ~1.1 GB for the metro's street graph, which the 4 GB
+    # server cannot spare, so like /pelias/ the server reaches it over the
+    # tailnet through the HOUSE'S nginx on :9966 and nothing new is opened on
+    # the desktop. Cost: Calm / Wander depend on the desktop being up; the app
+    # treats any failure here as "Direct" and shows OTP's own leg.
+    # PUBLIC (rate-limited): the native app calls this cross-origin; the engine
+    # owns its CORS headers and answers the preflight.
+    location /api/bike/ {
+        auth_basic off;
+        limit_req zone=otp_api burst=20 nodelay;
+
+        proxy_pass __BIKE_UPSTREAM__;
+        proxy_http_version 1.1;
+        proxy_ssl_server_name on;
+        proxy_ssl_name __PELIAS_HOST__;
+        proxy_set_header Host __PELIAS_HOST__;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 10s;
+        client_max_body_size 16k;
+    }
+
     # Go Mode debug-log sink -> Flask (127.0.0.1:8092) -> JSONL on disk. The
     # frontend streams its Redux action log + JS errors here for diagnosis.
     # Batches are larger than a push, so allow a roomier body.
