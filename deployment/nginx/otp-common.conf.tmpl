@@ -186,8 +186,12 @@
     # `runscout serve`, 127.0.0.1:8787 on the DESKTOP). The app sends the
     # rider's position and the stops they could board at; the engine answers
     # with the nicest ride that still catches each bus. Read-only compute, no
-    # state, ~0.5 s per call; the results screen fires one call per bike option,
-    # hence otp_api (10 r/s) rather than otp_ai (30 r/m).
+    # state. The results screen sends ONE call per search and mode, carrying
+    # every stop and bus it could board (up to 2000 candidates, ~110 bytes
+    # each: hence the 256k body), answered in 1-10 s and gzipped by the
+    # engine; Go Mode sends a one-stop call when it re-plans the bike leg.
+    # otp_ai's 30 r/m is plenty for that and keeps a 10 s computation from
+    # being asked for ten times a second.
     # Only this prefix is proxied: the engine's other routes (/api/routes can
     # start an Overpass download) stay unreachable from outside.
     # The engine holds ~1.1 GB for the metro's street graph, which the 4 GB
@@ -199,7 +203,7 @@
     # owns its CORS headers and answers the preflight.
     location /api/bike/ {
         auth_basic off;
-        limit_req zone=otp_api burst=20 nodelay;
+        limit_req zone=otp_ai burst=10 nodelay;
 
         proxy_pass __BIKE_UPSTREAM__;
         proxy_http_version 1.1;
@@ -208,8 +212,8 @@
         proxy_set_header Host __PELIAS_HOST__;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_read_timeout 10s;
-        client_max_body_size 16k;
+        proxy_read_timeout 30s;
+        client_max_body_size 256k;
     }
 
     # Go Mode debug-log sink -> Flask (127.0.0.1:8092) -> JSONL on disk. The
