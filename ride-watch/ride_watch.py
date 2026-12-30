@@ -1174,6 +1174,17 @@ CONSOLE_ERROR_IGNORE = (
     'An image named ',
 )
 
+# coarse-fix-acted-on (80.1b). On 2026-12-22 (`mxyzc53q-w0czax`) the phone sent
+# position fixes of 1129 m (12:12:41) and 1414 m (12:15:15) accuracy; the app
+# matched them like any other fix, flipped the status to `deviated` on the
+# first and jumped from leg 0 to leg 1 (TRANSITION_LEG) on the second, with
+# the rider standing at the stop. 300 m is the threshold the app half (80.1,
+# COARSE_FIX_HOLD_M) holds fixes at; the fix that triggered the action is the
+# one received within COARSE_FIX_MAX_AGE_MS before it (the app dispatches
+# UPDATE_POSITION and the actions it causes in the same tick, ~10 ms apart).
+COARSE_FIX_M = 300
+COARSE_FIX_MAX_AGE_MS = 3000
+
 # updater-checks-failed (79.2a). On 2026-12-15 the phone's self-updater failed
 # its version check eight times with no HTTP response at all (@capgo/capacitor-
 # updater's transport-error branch) and once failed to post its stats batch to
@@ -2408,6 +2419,12 @@ class Trip:
         # updater-checks-failed (79.2a): {"count", "firstMs", "lastMs"}.
         # Ride-scoped (SEGMENT_KEEPS) and filed once, by _end_trip.
         self.updater_fails = None
+        # coarse-fix-acted-on (80.1b): (record tMs, accuracy m) of the newest
+        # fix, and the app's own `position-held-coarse` session events as
+        # {"events", "firstMs", "lastMs", "worstM", "heldTotal"} (filed once, by
+        # _end_trip, as an info line).
+        self.last_fix_rec = None
+        self.held_coarse = None
         self.render_errors = {}                   # message -> recent tMs (59.1)
         self.render_error_fired = False           # one finding+page a ride
         # The open wake-lock refusal burst, or None. One launch's ladder of
@@ -2986,8 +3003,8 @@ class RideWatch:
             # for — and because both halves of one relaunch must reach the
             # same rule: they land 3 ms apart and are folded together there.
             self._rule_session_restart_while_aboard(session, t, obj, trip)
-        elif kind == "session" and obj.get("event") in ("bundle",
-                                                        "bundle_health"):
+        elif kind == "session" and obj.get("event") in (
+                "bundle", "bundle_health", "position-held-coarse"):
             # Same blind spot, other half: `typ` is left None for every
             # session record, so the bundle the phone is running and the
             # health gate's verdict on it both arrived and were dropped.
@@ -3793,6 +3810,8 @@ class RideWatch:
                               obj.get("native"), source="bundle")
         elif event == "bundle_health":
             self._rule_bundle_health(session, t, obj, trip)
+        elif event == "position-held-coarse":
+            self._note_held_coarse(trip, t, obj)
 
     def _note_bundle(self, device, t, version, native=None, source="bundle"):
         """Remember which web bundle a phone is running.
@@ -4418,7 +4437,7 @@ class RideWatch:
         "thread", "thread_events", "thread_cursor", "thread_pushes",
         "last_thread_push_ms", "notes", "report_path", "console_seen",
         "searches", "last_rider_action_ms", "wake_lock_bursts",
-        "updater_fails",
+        "updater_fails", "held_coarse",
         "restart_aboard_count", "restart_in_trip_count", "teleport_paged",
         "render_errors", "render_error_fired",
         "multi_stop", "segments_started",
@@ -5455,6 +5474,7 @@ class RideWatch:
         # len(trip.findings).
         self._rule_vehicle_match_never(trip, t)
         self._rule_updater_checks_failed(trip, t)
+        self._rule_held_coarse(trip, t)
         # ...and the arrival that the app never closed. Reaching here with an
         # arrival latched and a reason other than `stop` is itself the evidence
         # (18.3b); in replay this is usually the path that fires, because the
@@ -6402,6 +6422,12 @@ class RideWatch:
             self._thread_event(trip, t, line)
             self._thread_push(trip, line)
 
+        if p.get("status") == "deviated" \
+                and (prev or {}).get("status") != "deviated":
+            self._rule_coarse_fix_acted_on(
+                trip, t, "status -> deviated",
+                {"legIndex": p.get("currentLegIndex")})
+
         # deviated-streak bookkeeping
         if p.get("status") == "deviated":
             if trip.deviated_since_ms is None:
@@ -6488,6 +6514,7 @@ class RideWatch:
                     and isinstance(ts, (int, float))
                     and not isinstance(ts, bool) and ts > 0):
                 clock = int(ts)
+            trip.last_fix_rec = (t, coords.get("accuracy"))
             self._check_position_teleport(trip, t, lat, lon,
                                           coords.get("accuracy"), clock=clock)
             trip.last_fix = (lat, lon)
@@ -7462,6 +7489,9 @@ class RideWatch:
         leg_index = p.get("legIndex")
         if not isinstance(leg_index, int):
             return
+        self._rule_coarse_fix_acted_on(
+            trip, t, "TRANSITION_LEG -> leg %d" % leg_index,
+            {"legIndex": leg_index})
         # Before the alight-clear, because the rule is about the case this
         # method returns on: riding is None, so there is nothing to clear.
         self._rule_early_leg_transition(trip, t, leg_index)
@@ -9683,6 +9713,66 @@ class RideWatch:
             return
         self._finding(trip, t, "console-error", "info",
                       "console.error: %s" % msg[:120], {"message": msg})
+
+    def _rule_coarse_fix_acted_on(self, trip, t, action, ctx):
+        """coarse-fix-acted-on (80.1b): the app changed leg or went `deviated`
+        on a position fix whose accuracy circle was wider than COARSE_FIX_M.
+
+        warn: a fix that vague cannot say which leg the rider is on or whether
+        they left the route (2026-12-22 12:12:41, deviated on a 1129 m fix;
+        12:15:15, TRANSITION_LEG on a 1414 m fix, both with the rider at the
+        stop). `trip.last_fix_meta` holds the fix, but is timed on the fix's
+        own clock for a simulated source, so the record time and accuracy come
+        from `trip.last_fix_rec`; a fix older than COARSE_FIX_MAX_AGE_MS is not
+        what triggered the action.
+        """
+        rec = trip.last_fix_rec
+        if rec is None or t - rec[0] > COARSE_FIX_MAX_AGE_MS or t < rec[0]:
+            return
+        acc = rec[1]
+        if isinstance(acc, bool) or not isinstance(acc, (int, float)) \
+                or acc <= COARSE_FIX_M:
+            return
+        context = dict(ctx)
+        context.update({"accuracyM": round(acc, 1), "fixMs": rec[0],
+                        "thresholdM": COARSE_FIX_M, "action": action})
+        self._finding(
+            trip, t, "coarse-fix-acted-on", "warn",
+            "%s on a %.0f m accuracy fix (over %d m)"
+            % (action, acc, COARSE_FIX_M), context)
+
+    def _note_held_coarse(self, trip, t, obj):
+        """The app's own `position-held-coarse` session event (80.1): it held a
+        fix back instead of acting on it. Counted, filed once at ride end."""
+        if trip is None:
+            return
+        h = trip.held_coarse
+        if h is None:
+            h = trip.held_coarse = {"events": 0, "firstMs": t, "lastMs": t,
+                                    "worstM": 0.0, "heldTotal": 0}
+        h["events"] += 1
+        h["lastMs"] = t
+        acc = obj.get("accuracy")
+        if isinstance(acc, (int, float)) and not isinstance(acc, bool):
+            h["worstM"] = max(h["worstM"], float(acc))
+        cnt = obj.get("count")
+        if isinstance(cnt, int) and not isinstance(cnt, bool):
+            h["heldTotal"] = max(h["heldTotal"], cnt)
+
+    def _rule_held_coarse(self, trip, t):
+        """position-held-coarse (80.1): one info line a ride."""
+        h = trip.held_coarse
+        if not h or h.get("filed"):
+            return
+        h["filed"] = True
+        self._finding(
+            trip, t, "position-held-coarse", "info",
+            "app held back coarse fixes: %d event(s), worst %.0f m, first %s,"
+            " last %s" % (h["events"], h["worstM"], fmt_hms(h["firstMs"]),
+                          fmt_hms(h["lastMs"])),
+            {"events": h["events"], "worstM": h["worstM"],
+             "heldTotal": h["heldTotal"] or None,
+             "firstMs": h["firstMs"], "lastMs": h["lastMs"]})
 
     def _rule_updater_checks_failed(self, trip, t):
         """updater-checks-failed (79.2a): the self-updater's failed version

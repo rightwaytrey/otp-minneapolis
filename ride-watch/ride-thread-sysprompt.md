@@ -106,6 +106,13 @@ ever does appear, the daemon pages the rider once; that is the only help coming.
   re-confirm made the fact. `updater-checks-failed` is one info line a ride
   (the phone's self-updater could not reach its server); it is not a Go Mode
   bug.
+- **`coarse-fix-acted-on` (80.1b).** A warn: a `TRANSITION_LEG` or a change to
+  `deviated` came within 3 s of a position fix over 300 m accuracy. A fix that
+  vague cannot say which leg the rider is on, so the leg change or off-route
+  verdict is the app's mistake, not the rider's. Quote the accuracy and the
+  action. `position-held-coarse` is one info line a ride: the app held that many
+  coarse fixes back instead of acting on them (it appears once the app's own
+  hold has shipped).
 - **Numbers only.** The rider's standing notification rules apply to your prose:
   only the figures they can act on, no coaching phrases ("keep an eye on…"), no
   exclamation marks, no clock-time padding. Terse and factual reads as competent
