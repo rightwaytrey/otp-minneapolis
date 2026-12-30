@@ -937,6 +937,17 @@ ACTION_STORM_EXCLUDED = frozenset((
     "POSITION_RESPONSE", "SET_LIVE_LEG_TIMES", "SET_MAP_FOLLOW",
 ))
 #
+# plan-swap-storm / rider-pick-undone (37.2, warns, never pages). 2026-12-22
+# 17:49:30-41, session mxzc5fgg-vgf0z2: twelve "Use this" taps, each undone
+# 13-23 ms later by the auto-anchor -- 24 START_GO_MODE in 10 s, no type
+# reaching action-storm's 30. Over the 2026 day files the next-highest
+# START_GO_MODE count in 60 s is 4 (09-13, 09-21), and a rider re-target undone
+# within 1 s happens nowhere else.
+PLAN_SWAP_WINDOW_MS = 60 * 1000
+PLAN_SWAP_COUNT = 6
+PICK_UNDONE_MS = 1000
+PLAN_SWAP_DEDUP_MS = 5 * 60 * 1000
+#
 # note-unverifiable (17.11). Ride B, 15:53:50, rider note "Clicking does
 # nothing" with a screenshot — and nothing in the stream records that a tap
 # happened, so the claim could be neither confirmed nor contradicted.
@@ -2645,6 +2656,10 @@ class RideWatch:
         # ACTION_STORM_WINDOW_MS, and (session, type) -> last warn ms.
         self.action_rate = {}
         self.action_storm_last = {}
+        # plan-swap-storm / rider-pick-undone (37.2): session -> recent install
+        # and rider-pick times; (session, rule) -> last warn ms.
+        self.plan_swaps = collections.OrderedDict()
+        self.plan_swap_last = collections.OrderedDict()
         # session -> the simulated `source` its fixes carry (75.26b).
         self.simulated_sessions = collections.OrderedDict()
         # The relaunch gap (37.2): session -> (t, label) of its latest record,
@@ -2973,6 +2988,7 @@ class RideWatch:
         if typ == "UPDATE_POSITION":
             self._note_position_source(session, obj.get("payload"))
         self._rule_action_storm(session, t, kind, typ, trip)
+        self._rule_plan_swaps(session, t, kind, typ, obj.get("payload"), trip)
 
         if typ == "START_GO_MODE":
             self._on_start_go_mode(session, t, obj)
@@ -7867,6 +7883,73 @@ class RideWatch:
              "threshold": ACTION_STORM_COUNT,
              "firstMs": window[0],
              "legIndex": (trip.progress or {}).get("currentLegIndex")})
+
+    def _rule_plan_swaps(self, session, t, kind, typ, payload, trip):
+        """The plan being replaced over and over, and a rider's "Use this"
+        put back by the auto-anchor. 37.2 (warns, never a page); 82.1.
+
+        Same skips as action-storm: simulated sessions are not judged, and a
+        finding is filed only inside a trip.
+        """
+        if kind != "action" or typ not in ("START_GO_MODE", "PLAN_RETARGET"):
+            return
+        if session in self.simulated_sessions:
+            return
+        state = self.plan_swaps.get(session)
+        if state is None:
+            state = {"installs": collections.deque(),
+                     "picks": collections.deque(), "pick": None}
+            self._bounded_put(self.plan_swaps, session, state)
+        installs, picks = state["installs"], state["picks"]
+        for window in (installs, picks):
+            while window and window[0] <= t - PLAN_SWAP_WINDOW_MS:
+                window.popleft()
+
+        if typ == "START_GO_MODE":
+            installs.append(t)
+            if len(installs) >= PLAN_SWAP_COUNT:
+                self._plan_swap_finding(
+                    session, t, trip, "plan-swap-storm",
+                    "%d plan installs in %ds (%s-%s), %d rider pick(s) among"
+                    " them: the plan is being swapped in a loop"
+                    % (len(installs), PLAN_SWAP_WINDOW_MS // 1000,
+                       fmt_hms(installs[0]), fmt_hms(t), len(picks)),
+                    {"count": len(installs), "riderPicks": len(picks),
+                     "windowMs": PLAN_SWAP_WINDOW_MS,
+                     "threshold": PLAN_SWAP_COUNT, "firstMs": installs[0]})
+            return
+
+        if not isinstance(payload, dict) or payload.get("verdict") != "applied":
+            return
+        source, trip_id = payload.get("source"), payload.get("tripId")
+        if source == "rider":
+            picks.append(t)
+            state["pick"] = (t, trip_id)
+        elif source == "anchor" and state["pick"] is not None:
+            picked_ms, picked = state["pick"]
+            if picked and trip_id and picked != trip_id \
+                    and 0 <= t - picked_ms <= PICK_UNDONE_MS:
+                state["pick"] = None
+                self._plan_swap_finding(
+                    session, t, trip, "rider-pick-undone",
+                    "rider picked trip %s and the auto-anchor moved the plan"
+                    " to %s %d ms later (%d rider pick(s) in %ds)"
+                    % (picked, trip_id, t - picked_ms, len(picks),
+                       PLAN_SWAP_WINDOW_MS // 1000),
+                    {"pickedTripId": picked, "tripId": trip_id,
+                     "gapMs": t - picked_ms, "riderPicks": len(picks)})
+
+    def _plan_swap_finding(self, session, t, trip, rule, summary, context):
+        """One warn per rule per PLAN_SWAP_DEDUP_MS. No push_body: no page."""
+        if trip is None:
+            return
+        key = (session, rule)
+        last = self.plan_swap_last.get(key)
+        if last is not None and t - last <= PLAN_SWAP_DEDUP_MS:
+            return
+        self._bounded_put(self.plan_swap_last, key, t)
+        context["legIndex"] = (trip.progress or {}).get("currentLegIndex")
+        self._finding(trip, t, rule, "warn", summary, context)
 
     # -- what the rider had touched, and what was hanging while they did ----
     #

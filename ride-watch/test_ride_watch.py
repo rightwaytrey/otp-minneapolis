@@ -11785,6 +11785,148 @@ class TestActionStorm(RuleTestCase):
                           "SET_ACTIVE_ITINERARY"])
 
 
+class PlanSwapCase(RuleTestCase):
+    """37.2 (82.1's storm): shared builder and no-push assertion."""
+
+    def swaps(self, picks, undo_ms=17, gap_ms=900, trip=True,
+              source="rider", second="anchor", second_trip="1:920520",
+              verdict="applied", simulated=False):
+        """`picks` taps, each as the 12-22 records run: PLAN_RETARGET then
+        START_GO_MODE, and (second) the re-target that follows undo_ms later."""
+        b = StreamBuilder()
+        if trip:
+            b.start().advance(70 * 1000).progress(leg=1, stops=5)
+        if simulated:
+            b.action("UPDATE_POSITION", {"source": "replay"})
+        for _ in range(picks):
+            b.advance(gap_ms)
+            b.action("PLAN_RETARGET", {"source": source, "tripId": "1:920059",
+                                       "verdict": "applied"}).start()
+            if second:
+                b.advance(undo_ms)
+                b.action("PLAN_RETARGET", {"source": second,
+                                           "tripId": second_trip,
+                                           "verdict": verdict}).start()
+        return self.run_stream(b, finalize=False)
+
+    def both(self, watch):
+        return (self.find(watch, "plan-swap-storm"),
+                self.find(watch, "rider-pick-undone"))
+
+    def assert_never_pushed(self, watch, found):
+        for f in found:
+            self.assertEqual(f["severity"], "warn")
+            self.assertNotIn("paged", f)
+        self.assertEqual(watch.push_log, [])
+        self.assertEqual([t.pending_pages for t in watch.trips.values()
+                          if t.pending_pages], [])
+
+
+class TestPlanSwapStorm(PlanSwapCase):
+    def installs(self, n, gap_ms):
+        b = StreamBuilder().start().advance(70 * 1000).progress(leg=1, stops=5)
+        for _ in range(n):
+            b.advance(gap_ms).start()
+        return self.run_stream(b, finalize=False)
+
+    def test_six_installs_in_a_minute_is_one_warn(self):
+        watch = self.installs(24, 400)
+        found = self.find(watch, "plan-swap-storm")
+        self.assertEqual(len(found), 1, self.rules(watch))
+        self.assertEqual(found[0]["context"]["count"], 6)
+        self.assertEqual(found[0]["context"]["riderPicks"], 0)
+        self.assert_never_pushed(watch, found)
+
+    def test_five_installs_in_a_minute_say_nothing(self):
+        self.assertEqual(self.find(self.installs(5, 11000),
+                                   "plan-swap-storm"), [])
+
+    def test_six_spread_past_a_minute_say_nothing(self):
+        self.assertEqual(self.find(self.installs(6, 12100),
+                                   "plan-swap-storm"), [])
+
+    def test_no_trip_no_finding(self):
+        b = StreamBuilder()
+        for i in range(8):
+            b.advance(100).action("PLAN_RETARGET", {
+                "source": "rider" if i % 2 == 0 else "anchor",
+                "tripId": "1:%d" % i, "verdict": "applied"})
+        self.assertEqual(self.both(self.run_stream(b, finalize=False)),
+                         ([], []))
+
+    def test_one_warn_per_five_minutes(self):
+        b = StreamBuilder().start().advance(70 * 1000).progress(leg=1, stops=5)
+        for quiet_min in (2, 6, 0):     # the middle storm is suppressed
+            for _ in range(10):
+                b.advance(500).start()
+            b.advance(quiet_min * 60 * 1000)
+        watch = self.run_stream(b, finalize=False)
+        self.assertEqual(len(self.find(watch, "plan-swap-storm")), 2)
+
+    def test_a_simulated_session_is_not_judged(self):
+        self.assertEqual(self.both(self.swaps(12, simulated=True)), ([], []))
+
+
+class TestRiderPickUndone(PlanSwapCase):
+    def test_the_ping_pong_is_one_finding_of_each(self):
+        watch = self.swaps(12)
+        storm, undone = self.both(watch)
+        self.assertEqual((len(storm), len(undone)), (1, 1), self.rules(watch))
+        self.assertGreater(storm[0]["context"]["riderPicks"], 0)
+        self.assertEqual(undone[0]["context"]["pickedTripId"], "1:920059")
+        self.assertEqual(undone[0]["context"]["tripId"], "1:920520")
+        self.assertEqual(undone[0]["context"]["gapMs"], 17)
+        self.assert_never_pushed(watch, storm + undone)
+
+    def test_one_undone_pick_is_enough(self):
+        self.assertEqual(len(self.find(self.swaps(1), "rider-pick-undone")), 1)
+
+    def test_anchor_only_retargets_say_nothing(self):
+        watch = self.swaps(3, gap_ms=20000, source="anchor")
+        self.assertEqual(self.find(watch, "rider-pick-undone"), [])
+
+    def test_later_same_bus_refused_or_rider_is_not_undone(self):
+        for kw in ({"undo_ms": 1001}, {"second_trip": "1:920059"},
+                   {"verdict": "refused-overrun"}, {"second": "rider"}):
+            self.assertEqual(
+                self.find(self.swaps(1, **kw), "rider-pick-undone"), [], kw)
+
+
+REAL_LOG_1222 = os.path.expanduser("~/otp-debug-logs/debug-2026-12-22.jsonl")
+
+
+class TestPlanSwapsOnTheRealRides(RuleTestCase):
+    """2026-12-22 `mxzc5fgg-vgf0z2`: twelve "Use this" taps in ten seconds,
+    24 plan installs, and nothing filed. 09-13 and 09-21 hold the highest
+    normal peaks (4 installs in 60 s). Times are UTC."""
+
+    def slice(self, date, session, t0="00:00:00", t1="23:59:59"):
+        path = os.path.expanduser("~/otp-debug-logs/debug-%s.jsonl" % date)
+        if not os.path.exists(path):
+            self.skipTest("%s not present" % path)
+        return replay_session_slice(self, path, session,
+                                    utc_ms(date, t0), utc_ms(date, t1))
+
+    def test_the_1222_taps_are_one_finding_each_and_no_push(self):
+        watch = self.slice("2026-12-22", "mxzc5fgg-vgf0z2",
+                           "23:49:30", "23:49:41")
+        for rule in ("plan-swap-storm", "rider-pick-undone"):
+            found = self.find(watch, rule)
+            self.assertEqual(len(found), 1, (rule, self.rules(watch)))
+            self.assertEqual(found[0]["severity"], "warn")
+            self.assertNotIn("paged", found[0])
+        self.assertEqual([p for p in watch.push_log
+                          if p.get("kind") == "page"], [])
+
+    def test_the_normal_peaks_say_nothing(self):
+        for date, session in (("2026-09-13", "mu01c0py-nrwza6"),
+                              ("2026-09-21", "mubbbiy9-6zjoq9")):
+            watch = self.slice(date, session)
+            self.assertEqual(
+                [f for f in watch.all_findings if f["rule"] in
+                 ("plan-swap-storm", "rider-pick-undone")], [], date)
+
+
 class TestSessionRestartInTrip(RuleTestCase):
     """37.2 (ii): the app relaunched in a live trip before boarding.
 

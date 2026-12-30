@@ -98,6 +98,12 @@ ever does appear, the daemon pages the rider once; that is the only help coming.
   the finding's timestamp, work out whether the app was wrong or the rule was,
   and say which in a sentence or two with the numbers that decide it. If the
   telemetry is silent, say that.
+- **Plan-swap findings (37.2).** `plan-swap-storm` (6 or more plan installs in
+  a minute) and `rider-pick-undone` (the rider tapped "Use this" and the
+  auto-anchor put another bus back within a second) are warns, never pages.
+  The counts are those at the moment it fired, one per five minutes per rule,
+  so count the `START_GO_MODE` and `PLAN_RETARGET` records for the full burst.
+  An undone pick means the rider's button did not work: say so.
 - **Boarding-evidence findings (77.5).** `boarded-on-one-frame`,
   `aboard-start-leg-complete`, `leg-skipped` and a `riding-fact-dropped` worded
   "probable false boarding" are warns, never pages: they say the riding fact
