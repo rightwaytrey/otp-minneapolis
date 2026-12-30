@@ -14,6 +14,7 @@ Nothing here spawns a process, touches tmux, or reaches the network.
 """
 
 import atexit
+import datetime
 import glob
 import gzip
 import json
@@ -12709,6 +12710,232 @@ class TestRenderErrorBurst(RuleTestCase):
             self.burst(1, msg="Error: already running %d" % i, b=b)
         _, hits = self.hits(b)
         self.assertEqual(hits, [])
+
+
+REAL_LOG_1209 = real_log("debug-2026-12-09.jsonl")
+REAL_LOG_1215 = real_log("debug-2026-12-15.jsonl")
+
+
+def utc_ms(day, hms):
+    h, m, sec = [int(x) for x in hms.split(":")]
+    y, mo, d = [int(x) for x in day.split("-")]
+    return int(datetime.datetime(
+        y, mo, d, h, m, sec, tzinfo=datetime.timezone.utc).timestamp() * 1000)
+
+
+def replay_session_slice(case, path, session, t0, t1):
+    """Every record of one session with t0 <= t < t1 (ms), unfiltered by type
+    — the boarding-evidence rules read matches, progress, taps and console."""
+    tmp = tempfile.mkdtemp(prefix="ride-watch-real-")
+    case.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+    watch = quiet_watch(tmp)
+    with open(path, "rb") as f:
+        for raw in f:
+            if session.encode() not in raw:
+                continue
+            obj = json.loads(raw)
+            if t0 <= obj.get("t", 0) < t1:
+                watch.process(obj)
+    watch.finalize_replay()
+    return watch
+
+
+@unittest.skipUnless(os.path.exists(REAL_LOG_1209), "%s not present" % REAL_LOG_1209)
+class TestFalseBoardRulesOnTheRealRide1209(RuleTestCase):
+    """77.5: 2026-12-09 `mxgfreod-33mc2s`, the ride that boarded a Blue Line
+    train on one 94-s-old frame. Every timestamp below is UTC, from the day
+    file; the daemon had no rule for any of them (it filed only the dropped
+    fact, as "a boarding it had confirmed")."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="ride-watch-1209-")
+        cls.watch = quiet_watch(cls.tmp)
+        t0, t1 = utc_ms("2026-12-09", "18:13:00"), utc_ms("2026-12-09", "18:41:50")
+        with open(REAL_LOG_1209, "rb") as f:
+            for raw in f:
+                if b"mxgfreod-33mc2s" not in raw:
+                    continue
+                obj = json.loads(raw)
+                if t0 <= obj.get("t", 0) < t1:
+                    cls.watch.process(obj)
+        cls.watch.finalize_replay()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def one(self, rule):
+        hits = self.find(self.watch, rule)
+        self.assertEqual(len(hits), 1, [(f["rule"], f["tsMs"])
+                                        for f in self.watch.all_findings])
+        return hits[0]
+
+    def at(self, hms):
+        return utc_ms("2026-12-09", hms) // 1000
+
+    def test_b_first_progress_aboard_reads_the_leg_complete(self):
+        f = self.one("aboard-start-leg-complete")
+        self.assertEqual(f["tsMs"] // 1000, self.at("18:13:56"))
+        self.assertEqual(f["context"]["currentLegProgress"], 100)
+        self.assertEqual(f["severity"], "warn")
+
+    def test_c_the_alight_leg_was_skipped(self):
+        f = self.one("leg-skipped")
+        self.assertEqual(f["tsMs"] // 1000, self.at("18:35:39"))
+        self.assertEqual((f["context"]["fromLeg"], f["context"]["toLeg"]),
+                         (2, 4))
+        self.assertEqual(f["severity"], "warn")
+
+    def test_d_the_blue_line_boarding_rests_on_one_stale_frame(self):
+        f = self.one("boarded-on-one-frame")
+        self.assertEqual(f["tsMs"] // 1000, self.at("18:35:42"))
+        self.assertEqual(f["context"]["consecutiveFrames"], 1)
+        self.assertGreater(f["context"]["frameAgeS"], 60)
+        self.assertGreater(f["context"]["distanceMeters"], 200)
+
+    def test_a_the_drop_is_a_probable_false_boarding(self):
+        f = self.one("riding-fact-dropped")
+        self.assertEqual(f["tsMs"] // 1000, self.at("18:37:22"))
+        self.assertTrue(f["context"]["probableFalseBoarding"])
+        self.assertTrue(f["context"]["automaticConfirm"])
+        self.assertIn("a one-frame match", f["context"]["reasons"])
+        self.assertTrue(f["summary"].startswith("probable false boarding"))
+        self.assertNotIn("it had confirmed", f["summary"])
+        self.assertEqual(f["severity"], "warn")
+
+    def test_the_new_rules_never_page(self):
+        for rule in ("aboard-start-leg-complete", "leg-skipped",
+                     "boarded-on-one-frame", "riding-fact-dropped"):
+            for f in self.find(self.watch, rule):
+                self.assertNotEqual(f["severity"], "page", rule)
+                self.assertNotIn("paged", f)
+
+    def test_the_neighbouring_rules_are_unchanged(self):
+        rep = self.one("notification-repeat")
+        self.assertEqual(rep["tsMs"] // 1000, self.at("18:14:24"))
+        self.assertEqual(rep["severity"], "page")
+        dev = self.one("deviated-streak")
+        self.assertEqual(dev["tsMs"] // 1000, self.at("18:38:53"))
+        self.assertEqual(dev["severity"], "page")
+
+
+@unittest.skipUnless(os.path.exists(REAL_LOG_1215), "%s not present" % REAL_LOG_1215)
+class TestUpdaterLinesOnTheRealRide1215(RuleTestCase):
+    """79.2a: 2026-12-15 `mxozhzjr-er438v` — eight failed version checks and a
+    stats-batch failure were four of the ride's six findings."""
+
+    def test_the_updater_lines_are_one_info_line_not_console_errors(self):
+        watch = replay_session_slice(
+            self, REAL_LOG_1215, "mxozhzjr-er438v",
+            utc_ms("2026-12-15", "00:00:00"), utc_ms("2026-12-16", "00:00:00"))
+        for f in self.find(watch, "console-error"):
+            self.assertNotIn("CapgoUpdater", f["summary"])
+            self.assertNotIn("stats batch", f["summary"])
+        upd = self.find(watch, "updater-checks-failed")
+        self.assertEqual(len(upd), 1, self.rules(watch))
+        self.assertEqual(upd[0]["severity"], "info")
+        self.assertGreaterEqual(upd[0]["context"]["count"], 9)
+        self.assertLess(upd[0]["context"]["firstMs"],
+                        upd[0]["context"]["lastMs"])
+
+
+class TestBoardingEvidenceRulesSynthetic(RuleTestCase):
+    def match(self, b, frames, frame_age_s, dist, vehicle="1:900"):
+        return b.action("UPDATE_VEHICLE_MATCH", {
+            "consecutiveFrames": frames, "consecutiveMatches": frames,
+            "emptyPolls": 0,
+            "match": {"confidence": "high", "vehicleId": vehicle,
+                      "tripId": "1:100", "label": "9",
+                      "distanceMeters": dist,
+                      "frameSeconds": b.t / 1000.0 - frame_age_s}})
+
+    def test_one_fresh_near_frame_is_not_flagged(self):
+        b = StreamBuilder().start().advance(1000).progress(leg=1, prog=5)
+        self.match(b, 1, 10, 50)
+        b.advance(100).riding()
+        self.assertEqual(self.find(self.run_stream(b), "boarded-on-one-frame"), [])
+
+    def test_many_frames_are_not_flagged_however_old(self):
+        b = StreamBuilder().start().advance(1000).progress(leg=1, prog=5)
+        self.match(b, 5, 120, 400)
+        b.advance(100).riding()
+        self.assertEqual(self.find(self.run_stream(b), "boarded-on-one-frame"), [])
+
+    def test_the_riders_own_onboard_pick_is_not_flagged(self):
+        b = StreamBuilder().start().advance(1000).progress(leg=1, prog=5)
+        b.action("GO_MODE_CONTROL_TAP", {"control": "onboard-preview-confirm"})
+        self.match(b, 1, 120, 400)
+        b.advance(100).riding()
+        self.assertEqual(self.find(self.run_stream(b), "boarded-on-one-frame"), [])
+
+    def test_a_stale_one_frame_boarding_is_flagged_once(self):
+        b = StreamBuilder().start().advance(1000).progress(leg=1, prog=5)
+        self.match(b, 1, 94, 320)
+        b.advance(100).riding()
+        b.advance(1000).riding()
+        hits = self.find(self.run_stream(b), "boarded-on-one-frame")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["severity"], "warn")
+
+    def test_leg_skipped_needs_two_legs_and_the_same_bus(self):
+        b = StreamBuilder().start().advance(1000).progress(leg=1, prog=5)
+        b.riding(leg=1)
+        self.match(b, 40, 2, 20)
+        b.advance(500).transition_leg(2)
+        self.assertEqual(self.find(self.run_stream(b, finalize=False), "leg-skipped"), [])
+        b2 = StreamBuilder().start().advance(1000).progress(leg=1, prog=5)
+        b2.riding(leg=1)
+        self.match(b2, 40, 2, 20)
+        b2.advance(500).transition_leg(3)
+        hits = self.find(self.run_stream(b2, finalize=False), "leg-skipped")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual((hits[0]["context"]["fromLeg"], hits[0]["context"]["toLeg"]), (1, 3))
+
+    def test_leg_skipped_is_quiet_when_the_bus_is_not_matched(self):
+        b = StreamBuilder().start().advance(1000).progress(leg=1, prog=5)
+        b.riding(leg=1)
+        b.advance(500).transition_leg(3)
+        self.assertEqual(self.find(self.run_stream(b, finalize=False), "leg-skipped"), [])
+
+    def test_aboard_start_needs_the_first_tick_to_be_complete(self):
+        b = StreamBuilder().start().advance(1000).progress(leg=1, prog=5)
+        b.advance(1000).riding(leg=1)
+        b.advance(1000).progress(leg=1, prog=6)
+        b.advance(1000).progress(leg=1, prog=100)      # not the first tick
+        self.assertEqual(self.find(self.run_stream(b), "aboard-start-leg-complete"), [])
+        b2 = StreamBuilder().start().advance(1000).progress(leg=1, prog=5)
+        b2.advance(1000).riding(leg=1)
+        b2.advance(1000).progress(leg=1, prog=100)
+        hits = self.find(self.run_stream(b2), "aboard-start-leg-complete")
+        self.assertEqual(len(hits), 1)
+
+    def test_a_rider_confirmed_drop_keeps_the_rider_wording(self):
+        b = StreamBuilder().start().advance(1000).progress(leg=1, prog=5)
+        b.action("GO_MODE_CONTROL_TAP", {"control": "onboard-preview-confirm"})
+        b.advance(100).confirm_vehicle().riding()
+        b.advance(91000).clear_riding()
+        f = self.find(self.run_stream(b), "riding-fact-dropped")[0]
+        self.assertFalse(f["context"]["automaticConfirm"])
+        self.assertFalse(f["context"]["probableFalseBoarding"])
+        self.assertIn("rider confirmed", f["summary"])
+
+    def test_updater_lines_collapse_to_one_info_finding(self):
+        b = StreamBuilder().start().advance(1000).progress()
+        for i, m in enumerate(("CapgoUpdater : Error getting latest version",
+                               "CapgoUpdater : getLatest failed with error: response_error",
+                               "CapgoUpdater : Error sending stats batch",
+                               "CapgoUpdater : Error getting latest version")):
+            b.advance(1000).console("error", [m])
+        b.advance(1000).console("error", ["something else broke"])
+        watch = self.run_stream(b)
+        upd = self.find(watch, "updater-checks-failed")
+        self.assertEqual(len(upd), 1)
+        self.assertEqual(upd[0]["context"]["count"], 4)
+        self.assertEqual(upd[0]["severity"], "info")
+        errs = [f["summary"] for f in self.find(watch, "console-error")]
+        self.assertEqual(len(errs), 1, errs)
+        self.assertIn("something else", errs[0])
 
 
 if REAL_LOGS_MISSING:
