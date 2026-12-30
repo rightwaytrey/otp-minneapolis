@@ -54,8 +54,8 @@ if [ "$N" = "board" ]; then
   echo "routed to the router's inbox (no window started)"
 elif [ -f "$DIR/retired" ]; then
   echo "cycle $N has retired — press written to its inbox, thread NOT started"
-elif ! tmux list-windows -t transitnav -F '#W' 2>/dev/null | grep -qx "c$N"; then
-  tmux new-window -d -t transitnav -n "c$N" -c "$HOME/projects/otp-minneapolis" \
+elif ! tmux list-windows -t '=transitnav:' -F '#W' 2>/dev/null | grep -qx "c$N"; then
+  tmux new-window -d -t '=transitnav:' -n "c$N" -c "$HOME/projects/otp-minneapolis" \
     "$HOME/bin/pipeline-cycle-thread.sh $N"
   echo "started cycle thread c$N (tmux transitnav:c$N)"
 fi
