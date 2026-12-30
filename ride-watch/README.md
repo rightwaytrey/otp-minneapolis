@@ -99,7 +99,11 @@ That is exactly how the crash beacons, the `bundle_health` verdict and the
 | `session-churn` | the app re-mounted mid-ride and minted a new session id | warn |
 | `arrived-never-ended` | `SET_ARRIVED` latched and no `STOP_GO_MODE` 4m30s later — the client's own 3-minute auto-end plus slack | warn, once an arrival |
 | `arrived-far-from-destination` | arrival latched while the same tick's `distanceToDestination` is past the client's own 75 m `ARRIVAL_RADIUS_M` (not on a round trip's outbound pause) | warn, once an arrival |
-| `riding-fact-dropped` | a bare `CLEAR_RIDING` after a `CONFIRM_VEHICLE`, with no `TRANSITION_LEG` or `STOP_GO_MODE` to explain it | warn, once a ride |
+| `riding-fact-dropped` | a bare `CLEAR_RIDING` after a `CONFIRM_VEHICLE`, with no `TRANSITION_LEG` or `STOP_GO_MODE` to explain it. Worded **"probable false boarding"** when the confirm was the app's own (no `GO_MODE_CONTROL_TAP` / `SET_ONBOARD_CONFIRMING` in the previous 60 s) and the fact rested on a one-frame match or the phone was off the leg (`deviated` / >150 m); otherwise says whose confirm it was (77.5) | warn, once a ride |
+| `aboard-start-leg-complete` | the first `UPDATE_PROGRESS` after a `SET_RIDING` (or a trip opened aboard) reads the boarded leg >= 95 % (77.1/77.5b; 12-09 18:13:56Z) | warn, once a ride |
+| `leg-skipped` | `TRANSITION_LEG` more than one leg past the riding fact's leg while a live match (<10 s old) still names the ridden vehicle (12-09 18:35:39Z) | warn, once per from/to |
+| `boarded-on-one-frame` | `SET_RIDING` whose vehicle match has `consecutiveFrames` 1 and a frame >60 s old or a vehicle >200 m away, with no rider onboard tap in the previous 60 s (12-09 18:35:42Z) | warn, once per vehicle |
+| `updater-checks-failed` | the self-updater's "Error getting latest version" / "getLatest failed with error: response_error" / "Error sending stats batch" console errors, **counted** (not `console-error`) and filed once at ride end with count + first/last time (79.2a) | info, once a ride |
 | `resumed-trip` | a ride that began with no `START_GO_MODE` **anywhere in the stream**, so it has no replay fixture | warn (info when it is the daemon that restarted) |
 | `missed-start` | the ride's `START_GO_MODE` was in the stream and the follower never delivered it — or delivered it more than 15 min late (75.23, "the phone delivered this ride … late") — so the trip is opened from it rather than adopted | warn |
 | `vehicle-match-never` | a transit leg polled >=30 times and the live matcher never named a vehicle | warn |

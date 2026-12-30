@@ -98,6 +98,14 @@ ever does appear, the daemon pages the rider once; that is the only help coming.
   the finding's timestamp, work out whether the app was wrong or the rule was,
   and say which in a sentence or two with the numbers that decide it. If the
   telemetry is silent, say that.
+- **Boarding-evidence findings (77.5).** `boarded-on-one-frame`,
+  `aboard-start-leg-complete`, `leg-skipped` and a `riding-fact-dropped` worded
+  "probable false boarding" are warns, never pages: they say the riding fact
+  was built on thin evidence. When one lands, check the same minute for the
+  others and say whether the rider's own onboard tap or the app's own
+  re-confirm made the fact. `updater-checks-failed` is one info line a ride
+  (the phone's self-updater could not reach its server); it is not a Go Mode
+  bug.
 - **Numbers only.** The rider's standing notification rules apply to your prose:
   only the figures they can act on, no coaching phrases ("keep an eye on…"), no
   exclamation marks, no clock-time padding. Terse and factual reads as competent

@@ -1174,6 +1174,38 @@ CONSOLE_ERROR_IGNORE = (
     'An image named ',
 )
 
+# updater-checks-failed (79.2a). On 2026-12-15 the phone's self-updater failed
+# its version check eight times with no HTTP response at all (@capgo/capacitor-
+# updater's transport-error branch) and once failed to post its stats batch to
+# Capgo's own cloud — four of the ride's six findings were these lines filed as
+# `console-error`, each a distinct string so console_seen never collapsed them.
+# None of them is the app's navigation misbehaving and none is something the
+# rider or a fix in this app can act on, so they are counted here instead and
+# filed ONCE at the ride's end as one info line (count, first and last time).
+# The substrings are the stable tails; the emoji/prefix varies by plugin build.
+UPDATER_CHECK_MARKERS = (
+    "Error getting latest version",
+    "getLatest failed with error: response_error",
+    "Error sending stats batch",
+)
+
+# The boarding-evidence rules (77.5). On 2026-12-09 the app declared the rider
+# aboard a Blue Line train from ONE feed frame, 94 s old and 320 m away, 3 s
+# after it had skipped the rider's own bus's alight leg — and nothing in the
+# daemon said so until the fact was dropped 99 s later (and then called it "a
+# boarding it had confirmed"). These are the thresholds of the signals that
+# were there at the time.
+ONE_FRAME_STALE_S = 60          # a frame older than this was not "now"
+ONE_FRAME_FAR_M = 200           # ...and one this far was not "the vehicle we are on"
+ABOARD_START_COMPLETE_PCT = 95  # leg already this done on its first tick aboard
+# A CONFIRM_VEHICLE with no rider tap on the onboard flow this recently behind
+# it is the app confirming for itself.
+RIDER_CONFIRM_WINDOW_MS = 60 * 1000
+# The phone is "off the leg" for riding-fact-dropped when it is this far from
+# the route at the drop (the deviated-streak that followed 12-09's drop began
+# at the drop itself).
+OFF_LEG_M = 150
+
 # wake-lock-denied. The screen wake lock is what keeps the phone awake while
 # Go Mode navigates; when it is refused the screen sleeps mid-ride and the
 # rider loses the map, the turn cards, and the fix rate with them.
@@ -2169,6 +2201,17 @@ class Trip:
         # app dropping a fact it had confirmed. See _rule_riding_fact_dropped.
         self.confirm_vehicle = None
         self.riding_dropped_fired = False
+        # Boarding-evidence state (77.5). last_onboard_tap_ms is the rider's
+        # own onboard-flow gesture; a CONFIRM_VEHICLE with none behind it is
+        # the app confirming itself. riding_weak is why the CURRENT riding
+        # fact looks like a false boarding ([] = nothing suspicious).
+        self.last_onboard_tap_ms = None
+        self.confirm_machine = False
+        self.riding_weak = []
+        self.aboard_start_pending = False         # first progress after SET_RIDING
+        self.aboard_start_fired = False
+        self.one_frame_fired = set()              # vehicleIds already reported
+        self.leg_skipped_fired = set()            # (from, to) already reported
         self.progress = None                      # last UPDATE_PROGRESS snapshot
         self.last_pos_ms = start_ms
         # ...but that seed is the trip START, not a fix, and until a real one
@@ -2362,6 +2405,9 @@ class Trip:
         self.searches = collections.OrderedDict()
         self.bike_egress_fired = set()            # searchIds already reported
         self.console_seen = set()
+        # updater-checks-failed (79.2a): {"count", "firstMs", "lastMs"}.
+        # Ride-scoped (SEGMENT_KEEPS) and filed once, by _end_trip.
+        self.updater_fails = None
         self.render_errors = {}                   # message -> recent tMs (59.1)
         self.render_error_fired = False           # one finding+page a ride
         # The open wake-lock refusal burst, or None. One launch's ladder of
@@ -3042,8 +3088,14 @@ class RideWatch:
                 pv = obj.get("payload") or {}
                 trip.confirm_vehicle = (t, pv.get("vehicleId"),
                                         pv.get("tripId"), pv.get("label"))
+                tap = trip.last_onboard_tap_ms
+                trip.confirm_machine = (tap is None
+                                        or t - tap > RIDER_CONFIRM_WINDOW_MS)
+            elif typ in ("GO_MODE_CONTROL_TAP", "SET_ONBOARD_CONFIRMING"):
+                trip.last_onboard_tap_ms = t
             elif typ == "CLEAR_RIDING":
                 self._rule_riding_fact_dropped(trip, t)
+                trip.riding_weak = []
                 trip.riding = None
                 self._mark_dirty()
             elif typ == "TRANSITION_LEG":
@@ -4366,6 +4418,7 @@ class RideWatch:
         "thread", "thread_events", "thread_cursor", "thread_pushes",
         "last_thread_push_ms", "notes", "report_path", "console_seen",
         "searches", "last_rider_action_ms", "wake_lock_bursts",
+        "updater_fails",
         "restart_aboard_count", "restart_in_trip_count", "teleport_paged",
         "render_errors", "render_error_fired",
         "multi_stop", "segments_started",
@@ -4903,6 +4956,9 @@ class RideWatch:
             "setAtMs": set_ms,
             "adoptedAtStartMs": t,
         }
+        # 77.5b: a trip opened aboard has its first progress tick judged too
+        # (2026-12-09 18:13:56.200: leg 0 at 100 % on the trip's first tick).
+        trip.aboard_start_pending = True
         self.log.info(
             "trip opened aboard: session=%s SET_RIDING %s (%d ms before"
             " START_GO_MODE) trip %s vehicle %s -> leg %d"
@@ -5398,6 +5454,7 @@ class RideWatch:
         # answered once the ride is over, and the report request quotes
         # len(trip.findings).
         self._rule_vehicle_match_never(trip, t)
+        self._rule_updater_checks_failed(trip, t)
         # ...and the arrival that the app never closed. Reaching here with an
         # arrival latched and a reason other than `stop` is itself the evidence
         # (18.3b); in replay this is usually the path that fires, because the
@@ -6312,6 +6369,7 @@ class RideWatch:
             "tMs": t,
         }
         self._note_destination_distance(trip, p.get("distanceToDestination"))
+        self._rule_aboard_start_leg_complete(trip, t, p)
         self._rule_access_leg_transit_speed(trip, t, p)
         # Per-leg last progress. early-leg-transition asks about the leg the
         # rider is LEAVING, and by the time TRANSITION_LEG arrives
@@ -7042,6 +7100,10 @@ class RideWatch:
         trip.last_vehicle_match = {
             "tMs": t,
             "consecutiveMatches": p.get("consecutiveMatches"),
+            # 77.5: how many distinct feed frames agreed, and how old / far
+            # the frame was — what boarded-on-one-frame reads at SET_RIDING.
+            "consecutiveFrames": p.get("consecutiveFrames"),
+            "frameSeconds": (match or {}).get("frameSeconds"),
             "emptyPolls": p.get("emptyPolls"),
             "confidence": (match or {}).get("confidence"),
             "vehicleId": (match or {}).get("vehicleId"),
@@ -7199,6 +7261,8 @@ class RideWatch:
             "swap_seq": trip.swap_seq,
             "setAtMs": t,
         }
+        self._rule_boarded_on_one_frame(trip, t, new)
+        trip.aboard_start_pending = True
         old = trip.riding
         if (old and old.get("tripId") and new["tripId"]
                 and old["tripId"] != new["tripId"]
@@ -7219,6 +7283,97 @@ class RideWatch:
                               or "bus")))
         trip.riding = new
         self._mark_dirty()
+
+    def _rule_aboard_start_leg_complete(self, trip, t, p):
+        """aboard-start-leg-complete (77.1/77.5b): the first progress tick
+        after the app declares the rider aboard already reads the leg done.
+
+        2026-12-09 18:13:56.200 `mxgfreod-33mc2s`: SET_RIDING 18:13:56.173,
+        then UPDATE_PROGRESS currentLegProgress 100 on leg 0 — the onboard
+        flow had built a leg that ended where the rider stood. Only the FIRST
+        tick after a SET_RIDING is judged (a leg finishing later is just a
+        leg finishing), once a ride. warn.
+        """
+        if not trip.aboard_start_pending:
+            return
+        trip.aboard_start_pending = False
+        riding = trip.riding
+        pct = p.get("currentLegProgress")
+        if (riding is None or trip.aboard_start_fired
+                or not isinstance(pct, (int, float))
+                or pct < ABOARD_START_COMPLETE_PCT):
+            return
+        leg = p.get("currentLegIndex")
+        ridden = riding.get("legIndex")
+        if isinstance(ridden, int) and ridden >= 0 and leg != ridden:
+            return
+        trip.aboard_start_fired = True
+        self._finding(
+            trip, t, "aboard-start-leg-complete", "warn",
+            "first progress after boarding reads leg %s at %.0f%% — the"
+            " boarded leg ends where the rider is" % (leg, pct),
+            {"legIndex": leg, "currentLegProgress": pct,
+             "tripId": riding.get("tripId"),
+             "vehicleId": riding.get("vehicleId"),
+             "msSinceSetRiding": t - (riding.get("setAtMs") or t)})
+
+    def _rule_boarded_on_one_frame(self, trip, t, new):
+        """boarded-on-one-frame (77.5d): SET_RIDING resting on one stale frame.
+
+        2026-12-09 18:35:42.114 `mxgfreod-33mc2s`: SET_RIDING for the Blue Line
+        (vehicle 1:31170) with the matcher's `consecutiveFrames` 1, the frame
+        94 s old (frameSeconds 1796841248 vs 1796841342) and 320 m away — one
+        reading, from a vehicle that was not where the rider was, three
+        seconds after the app skipped the rider's own 539 alight leg. The
+        fact was dropped 99 s later. Also records WHY the fact looks weak, for
+        riding-fact-dropped to quote when it goes (riding_weak).
+
+        warn, not page: a seated rider cannot act on "the boarding might be
+        wrong" in the next minute, and the screen they are reading is the one
+        the finding is about — the same call early-leg-transition makes. One
+        finding per vehicle a ride (the swap re-asserts the same fact).
+        """
+        m = trip.last_vehicle_match or {}
+        # A swap re-asserts the same fact (18:35:43.215 re-sent 18:35:42's)
+        # with the matcher's state gone; keep what we already knew of it.
+        prior = trip.riding or {}
+        if not (prior.get("vehicleId")
+                and prior.get("vehicleId") == new.get("vehicleId")):
+            trip.riding_weak = []
+        # The rider's own pick on the onboard flow is their evidence, not the
+        # matcher's: 2026-12-09 18:14:22 was a rider-picked bus.
+        tap = trip.last_onboard_tap_ms
+        if tap is not None and t - tap <= RIDER_CONFIRM_WINDOW_MS:
+            return
+        same = ((m.get("vehicleId") and m.get("vehicleId") == new.get("vehicleId"))
+                or (m.get("tripId") and m.get("tripId") == new.get("tripId")))
+        if not same or m.get("consecutiveFrames") != 1:
+            return
+        if "a one-frame match" not in trip.riding_weak:
+            trip.riding_weak.append("a one-frame match")
+        fs = m.get("frameSeconds")
+        age_s = (t / 1000.0 - fs) if isinstance(fs, (int, float)) else None
+        dist = m.get("distanceMeters")
+        stale = age_s is not None and age_s > ONE_FRAME_STALE_S
+        far = isinstance(dist, (int, float)) and dist > ONE_FRAME_FAR_M
+        if not (stale or far):
+            return
+        key = new.get("vehicleId") or new.get("tripId")
+        if key in trip.one_frame_fired:
+            return
+        trip.one_frame_fired.add(key)
+        self._finding(
+            trip, t, "boarded-on-one-frame", "warn",
+            "boarded %s on ONE feed frame%s%s — a weak basis for the riding"
+            " fact" % (
+                new.get("routeShortName") or new.get("headsign")
+                or new.get("vehicleId") or "?",
+                (", %ds old" % age_s) if stale else "",
+                (", %dm from the rider" % dist) if far else ""),
+            {"vehicleId": new.get("vehicleId"), "tripId": new.get("tripId"),
+             "legIndex": new.get("legIndex"), "consecutiveFrames": 1,
+             "frameAgeS": None if age_s is None else round(age_s),
+             "distanceMeters": dist})
 
     def _rule_riding_fact_dropped(self, trip, t):
         """CLEAR_RIDING after a confirmed vehicle, with nothing to explain it.
@@ -7251,14 +7406,43 @@ class RideWatch:
             return
         trip.riding_dropped_fired = True
         held = max(0, t - confirmed_ms)
+        who = label or vehicle or trip_id or "?"
+        # 77.5: on 2026-12-09 the CONFIRM_VEHICLE here was the swap's own
+        # re-confirm (18:35:43.249Z, no rider tap in the minute before) of a
+        # fact built on one frame, and the old text called it "a boarding it
+        # had confirmed". Say what it was.
+        machine = trip.confirm_machine
+        prog = trip.progress or {}
+        off_leg = (prog.get("status") == "deviated"
+                   or (isinstance(trip.prev_dist, (int, float))
+                       and trip.prev_dist > OFF_LEG_M))
+        reasons = list(trip.riding_weak)
+        if off_leg:
+            reasons.append("the phone off the leg")
+        probable = bool(machine and reasons)
+        if probable:
+            summary = (
+                "probable false boarding: CLEAR_RIDING %ds after the app's"
+                " own CONFIRM_VEHICLE %s (no rider tap) on %s — the riding"
+                " fact was dropped with no leg change or stop"
+                % (held // 1000, who, " and ".join(reasons)))
+        elif machine:
+            summary = (
+                "CLEAR_RIDING %ds after the app's own CONFIRM_VEHICLE %s (no"
+                " rider tap) with no leg change or stop — the riding fact"
+                " was dropped" % (held // 1000, who))
+        else:
+            summary = (
+                "CLEAR_RIDING %ds after the rider's CONFIRM_VEHICLE %s with"
+                " no leg change or stop — the app dropped a boarding the"
+                " rider confirmed" % (held // 1000, who))
         self._finding(
-            trip, t, "riding-fact-dropped", "warn",
-            "CLEAR_RIDING %ds after CONFIRM_VEHICLE %s with no leg change"
-            " or stop — the app dropped a boarding it had confirmed"
-            % (held // 1000, label or vehicle or trip_id or "?"),
+            trip, t, "riding-fact-dropped", "warn", summary,
             {"confirmedMs": confirmed_ms, "heldMs": held,
              "vehicleId": vehicle, "tripId": trip_id, "label": label,
-             "legIndex": (trip.riding or {}).get("legIndex")})
+             "legIndex": (trip.riding or {}).get("legIndex"),
+             "automaticConfirm": bool(machine),
+             "probableFalseBoarding": probable, "reasons": reasons})
 
     def _on_transition_leg(self, trip, t, p):
         """Mirror the app's alight clear.
@@ -7287,12 +7471,45 @@ class RideWatch:
         ridden_leg = riding.get("legIndex")
         if not isinstance(ridden_leg, int) or ridden_leg < 0:
             return
+        self._rule_leg_skipped(trip, t, ridden_leg, leg_index)
         if leg_index > ridden_leg:
             trip.riding = None
             self.log.info(
                 "riding cleared on alight: session=%s leg %s -> %s"
                 % (trip.session, ridden_leg, leg_index))
             self._mark_dirty()
+
+    def _rule_leg_skipped(self, trip, t, ridden_leg, leg_index):
+        """leg-skipped (77.5c): a transition more than one leg ahead of the
+        leg being ridden, while the live match still names the rider's bus.
+
+        2026-12-09 18:35:39.090 `mxgfreod-33mc2s`: TRANSITION_LEG 4 with the
+        riding fact on the 539's leg and the 539 (SL-60149) still the high-
+        confidence match 1 s earlier (frame 44, 436 m) — leg 3, the transfer
+        walk, was never walked. warn: the rider is reading the screen it is
+        about; the evidence goes to the report. Once per (from, to).
+        """
+        if leg_index <= ridden_leg + 1:
+            return
+        m = trip.last_vehicle_match or {}
+        rid = trip.riding or {}
+        if not (m.get("vehicleId") and m.get("vehicleId") == rid.get("vehicleId")
+                and m.get("confidence") not in (None, "none")
+                and t - (m.get("tMs") or 0) < 10000):
+            return
+        key = (ridden_leg, leg_index)
+        if key in trip.leg_skipped_fired:
+            return
+        trip.leg_skipped_fired.add(key)
+        self._finding(
+            trip, t, "leg-skipped", "warn",
+            "TRANSITION_LEG %d -> %d skips %d leg(s) while still matched to"
+            " the vehicle ridden on leg %d" % (
+                ridden_leg, leg_index, leg_index - ridden_leg - 1, ridden_leg),
+            {"fromLeg": ridden_leg, "toLeg": leg_index,
+             "vehicleId": rid.get("vehicleId"),
+             "matchConfidence": m.get("confidence"),
+             "matchDistanceM": m.get("distanceMeters")})
 
     def _leg_is_transit(self, trip, idx):
         """Does the itinerary call leg `idx` a transit leg? None = cannot tell.
@@ -9447,6 +9664,14 @@ class RideWatch:
             msg = str(msg)[:300]
         except Exception:
             msg = "<unprintable>"
+        # Counted BEFORE the dedupe: the count is the point (79.2a).
+        if any(m in msg for m in UPDATER_CHECK_MARKERS):
+            u = trip.updater_fails
+            if u is None:
+                u = trip.updater_fails = {"count": 0, "firstMs": t, "lastMs": t}
+            u["count"] += 1
+            u["lastMs"] = t
+            return
         if msg in trip.console_seen:
             return
         trip.console_seen.add(msg)
@@ -9458,6 +9683,22 @@ class RideWatch:
             return
         self._finding(trip, t, "console-error", "info",
                       "console.error: %s" % msg[:120], {"message": msg})
+
+    def _rule_updater_checks_failed(self, trip, t):
+        """updater-checks-failed (79.2a): the self-updater's failed version
+        checks / stats posts, counted by _rule_console and filed once, here.
+        info: nothing the rider or this app's code can act on."""
+        u = trip.updater_fails
+        if not u or u.get("filed"):
+            return
+        u["filed"] = True
+        self._finding(
+            trip, t, "updater-checks-failed", "info",
+            "app updater: %d failed check(s) (version check / stats), first"
+            " %s, last %s" % (u["count"], fmt_hms(u["firstMs"]),
+                              fmt_hms(u["lastMs"])),
+            {"count": u["count"], "firstMs": u["firstMs"],
+             "lastMs": u["lastMs"]})
 
     def _rule_render_error_burst(self, trip, t, obj):
         """render-error-burst: the map's render loop is dead (59.1).
