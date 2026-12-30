@@ -12938,6 +12938,88 @@ class TestBoardingEvidenceRulesSynthetic(RuleTestCase):
         self.assertIn("something else", errs[0])
 
 
+REAL_LOG_1222 = real_log("debug-2026-12-22.jsonl")
+
+
+class TestCoarseFixActedOn(RuleTestCase):
+    """80.1b: a leg change or a `deviated` flip made on a fix over 300 m."""
+
+    def coarse(self, b, accuracy):
+        return b.position(accuracy=accuracy)
+
+    def test_deviated_on_a_coarse_fix_warns(self):
+        b = StreamBuilder().start().advance(1000).progress(status="on_track")
+        b.advance(1000)
+        self.coarse(b, 1129.0)
+        b.advance(10).progress(status="deviated")
+        f = self.find(self.run_stream(b), "coarse-fix-acted-on")
+        self.assertEqual(len(f), 1)
+        self.assertEqual(f[0]["severity"], "warn")
+        self.assertEqual(f[0]["context"]["accuracyM"], 1129.0)
+        self.assertIn("deviated", f[0]["summary"])
+
+    def test_transition_leg_on_a_coarse_fix_warns(self):
+        b = StreamBuilder().start().advance(1000).progress()
+        b.advance(1000)
+        self.coarse(b, 1414)
+        b.advance(7).transition_leg(2)
+        f = self.find(self.run_stream(b), "coarse-fix-acted-on")
+        self.assertEqual(len(f), 1)
+        self.assertIn("TRANSITION_LEG -> leg 2", f[0]["summary"])
+        self.assertEqual(f[0]["context"]["legIndex"], 2)
+
+    def test_a_good_fix_does_not_warn(self):
+        b = StreamBuilder().start().advance(1000).progress()
+        b.advance(1000)
+        self.coarse(b, 300)           # at the threshold is not over it
+        b.advance(10).progress(status="deviated")
+        b.advance(1000).position(accuracy=12.0)
+        b.advance(10).transition_leg(2)
+        self.assertEqual(self.find(self.run_stream(b), "coarse-fix-acted-on"), [])
+
+    def test_a_stale_coarse_fix_is_not_the_trigger(self):
+        b = StreamBuilder().start().advance(1000).progress()
+        b.advance(1000)
+        self.coarse(b, 900)
+        b.advance(20000).transition_leg(2)
+        self.assertEqual(self.find(self.run_stream(b), "coarse-fix-acted-on"), [])
+
+    def test_staying_deviated_does_not_refire(self):
+        b = StreamBuilder().start().advance(1000).progress(status="deviated")
+        b.advance(1000)
+        self.coarse(b, 900)
+        b.advance(10).progress(status="deviated")
+        self.assertEqual(self.find(self.run_stream(b), "coarse-fix-acted-on"), [])
+
+    def test_held_coarse_events_become_one_info_line(self):
+        b = StreamBuilder().start().advance(1000).progress()
+        for acc, n in ((1129, 1), (1414, 2), (800, 3)):
+            b.advance(5000)._envelope(kind="session", event="position-held-coarse",
+                                      accuracy=acc, source="native#3", count=n)
+        f = self.find(self.run_stream(b), "position-held-coarse")
+        self.assertEqual(len(f), 1)
+        self.assertEqual(f[0]["severity"], "info")
+        self.assertEqual(f[0]["context"]["events"], 3)
+        self.assertEqual(f[0]["context"]["worstM"], 1414.0)
+        self.assertEqual(f[0]["context"]["heldTotal"], 3)
+
+    @unittest.skipUnless(os.path.exists(REAL_LOG_1222),
+                         "%s not present" % REAL_LOG_1222)
+    def test_the_1222_ride_fires_at_1212_41_and_1215_15(self):
+        """2026-12-22 `mxyzc53q-w0czax`: deviated on a 1129 m fix, then
+        TRANSITION_LEG on a 1414 m fix, both on the old (unheld) telemetry."""
+        watch, tmp = replay_session(REAL_LOG_1222, "mxyzc53q-w0czax")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        watch.finalize_replay()
+        fires = [(f["time"], f["context"]["accuracyM"], f["context"]["action"])
+                 for f in watch.all_findings
+                 if f["rule"] == "coarse-fix-acted-on"]
+        self.assertEqual(
+            fires,
+            [("12:12:41", 1128.8, "status -> deviated"),
+             ("12:15:15", 1414.0, "TRANSITION_LEG -> leg 1")])
+
+
 if REAL_LOGS_MISSING:
     # 75.27: a skip is not a pass. Fourteen real-incident tests read "OK
     # (skipped=14)" for weeks while the 07-29 page they guard was removed.
